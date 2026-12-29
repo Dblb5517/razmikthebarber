@@ -207,6 +207,7 @@ function attemptsFor(ip) {
 
 const app = express();
 app.disable("x-powered-by");
+if (process.env.NODE_ENV === "production") app.set("trust proxy", 1);
 app.use((request, response, next) => {
   response.set({
     "X-Content-Type-Options": "nosniff",
@@ -226,6 +227,11 @@ app.use("/uploads", express.static(uploadDirectory, { fallthrough: false, immuta
 
 app.post("/api/webhooks/stripe", handleStripeWebhook(database));
 app.use("/api", createCustomerRouter({ database }));
+
+app.get("/api/health", (request, response) => {
+  response.set("Cache-Control", "no-store");
+  response.json({ status: "ok" });
+});
 
 app.get("/api/products", (request, response) => {
   response.set("Cache-Control", "no-store");

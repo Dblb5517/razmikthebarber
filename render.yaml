@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: razmikthebarber
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    disk:
+      name: shop-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3001"
+      - key: DATABASE_PATH
+        value: /var/data/shop.sqlite
+      - key: UPLOAD_DIRECTORY
+        value: /var/data/uploads
+      - key: CUSTOMER_PUBLIC_URL
+        value: https://razmikthebarber.store
+      - key: ADMIN_PASSWORD
+        sync: false
