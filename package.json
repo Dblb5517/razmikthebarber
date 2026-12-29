@@ -9,7 +9,9 @@
   "scripts": {
     "dev": "concurrently --kill-others -n api,web \"node --env-file-if-exists=.env server/index.js\" \"vite\"",
     "build": "vite build",
-    "start": "node --env-file-if-exists=.env server/index.js"
+    "start": "node --env-file-if-exists=.env server/index.js",
+    "predeploy": "npm run build && node --input-type=module -e \"import fs from 'node:fs'; fs.copyFileSync('dist/index.html','dist/404.html')\"",
+    "deploy": "gh-pages -d dist"
   },
   "dependencies": {
     "@paypal/react-paypal-js": "^8.8.3",
@@ -25,6 +27,7 @@
     "vite": "^6.3.5"
   },
   "devDependencies": {
-    "concurrently": "^10.1.0"
+    "concurrently": "^10.1.0",
+    "gh-pages": "^6.3.0"
   }
 }
