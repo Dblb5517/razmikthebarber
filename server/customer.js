@@ -127,62 +127,22 @@ function validateShipping(input) {
   return shipping;
 }
 
-function buildRouter({ database }) {
-  database.exec(`
-    CREATE TABLE IF NOT EXISTS customers (
-      id TEXT PRIMARY KEY,
-      email TEXT NOT NULL UNIQUE,
-      password_hash TEXT NOT NULL,
-      password_salt TEXT NOT NULL,
-      email_verified INTEGER NOT NULL DEFAULT 0,
-      verification_token_hash TEXT,
-      verification_expires_at TEXT,
-      reset_token_hash TEXT,
-      reset_expires_at TEXT,
-      created_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS orders (
-      id TEXT PRIMARY KEY,
-      customer_id TEXT NOT NULL REFERENCES customers(id),
-      provider TEXT NOT NULL,
-      provider_order_id TEXT,
-      status TEXT NOT NULL,
-      amount_cents INTEGER NOT NULL,
-      shipping_address TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS order_items (
-      id TEXT PRIMARY KEY,
-      order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-      product_id TEXT NOT NULL,
-      name TEXT NOT NULL,
-      unit_price_cents INTEGER NOT NULL,
-      quantity INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS orders_customer_created_idx ON orders(customer_id, created_at DESC);
-  `);
-
-  const findCustomerByEmail = database.prepare("SELECT * FROM customers WHERE email = ?");
-  const findCustomerById = database.prepare("SELECT * FROM customers WHERE id = ?");
-  const saveVerification = database.prepare("UPDATE customers SET verification_token_hash = ?, verification_expires_at = ? WHERE id = ?");
-  const saveReset = database.prepare("UPDATE customers SET reset_token_hash = ?, reset_expires_at = ? WHERE id = ?");
-  const findCustomerByVerification = database.prepare("SELECT * FROM customers WHERE verification_token_hash = ? AND verification_expires_at > ?");
-  const findCustomerByReset = database.prepare("SELECT * FROM customers WHERE reset_token_hash = ? AND reset_expires_at > ?");
-  const insertCustomer = database.prepare("INSERT INTO customers (id, email, password_hash, password_salt, email_verified, verification_token_hash, verification_expires_at, created_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)");
-  const insertOrder = database.prepare("INSERT INTO orders (id, customer_id, provider, status, amount_cents, shipping_address, created_at, updated_at) VALUES (?, ?, ?, 'pending_payment', ?, ?, ?, ?)");
-  const insertOrderItem = database.prepare("INSERT INTO order_items (id, order_id, product_id, name, unit_price_cents, quantity) VALUES (?, ?, ?, ?, ?, ?)");
-  const updateOrderProvider = database.prepare("UPDATE orders SET provider_order_id = ?, updated_at = ? WHERE id = ?");
-  const updateOrderStatus = database.prepare("UPDATE orders SET status = ?, updated_at = ? WHERE id = ?");
-  const orderForCustomer = database.prepare("SELECT * FROM orders WHERE id = ? AND customer_id = ?");
-  const orderItems = database.prepare("SELECT * FROM order_items WHERE order_id = ?");
-  const customerOrders = database.prepare("SELECT * FROM orders WHERE customer_id = ? ORDER BY created_at DESC");
+function buildRouter({ db }) {
+  const findCustomerByEmail = (email) => db.get("SELECT * FROM customers WHERE email = ?", [email]);
+  const findCustomerById = (id) => db.get("SELECT * FROM customers WHERE id = ?", [id]);
+  const saveVerification = (tokenHash, expiresAt, id) => db.run("UPDATE customers SET verification_token_hash = ?, verification_expires_at = ? WHERE id = ?", [tokenHash, expiresAt, id]);
+  const saveReset = (tokenHash, expiresAt, id) => db.run("UPDATE customers SET reset_token_hash = ?, reset_expires_at = ? WHERE id = ?", [tokenHash, expiresAt, id]);
+  const findCustomerByVerification = (tokenHash, now) => db.get("SELECT * FROM customers WHERE verification_token_hash = ? AND verification_expires_at > ?", [tokenHash, now]);
+  const findCustomerByReset = (tokenHash, now) => db.get("SELECT * FROM customers WHERE reset_token_hash = ? AND reset_expires_at > ?", [tokenHash, now]);
+  const updateOrderProvider = (providerOrderId, updatedAt, id) => db.run("UPDATE orders SET provider_order_id = ?, updated_at = ? WHERE id = ?", [providerOrderId, updatedAt, id]);
+  const updateOrderStatus = (status, updatedAt, id) => db.run("UPDATE orders SET status = ?, updated_at = ? WHERE id = ?", [status, updatedAt, id]);
+  const orderForCustomer = (id, customerId) => db.get("SELECT * FROM orders WHERE id = ? AND customer_id = ?", [id, customerId]);
   const router = Router();
 
-  router.get("/customer/session", (request, response) => {
+  router.get("/customer/session", async (request, response) => {
     response.set("Cache-Control", "no-store");
     const session = getCustomerSession(request);
-    const customer = session ? findCustomerById.get(session.customerId) : null;
+    const customer = session ? await findCustomerById(session.customerId) : null;
     response.json({
       authenticated: Boolean(session && customer),
       email: customer?.email || "",
@@ -197,30 +157,33 @@ function buildRouter({ database }) {
     const email = normalizedEmail(request.body?.email);
     const password = request.body?.password;
     validPassword(password);
-    if (findCustomerByEmail.get(email)) return response.status(409).json({ error: "An account already exists for this email. Sign in or reset its password." });
+    if (await findCustomerByEmail(email)) return response.status(409).json({ error: "An account already exists for this email. Sign in or reset its password." });
 
     const id = randomUUID();
     const verificationToken = createToken();
     const credentials = makePasswordHash(password);
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-    insertCustomer.run(id, email, credentials.hash, credentials.salt, digest(verificationToken).toString("hex"), expiresAt, new Date().toISOString());
+    await db.run(
+      "INSERT INTO customers (id, email, password_hash, password_salt, email_verified, verification_token_hash, verification_expires_at, created_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)",
+      [id, email, credentials.hash, credentials.salt, digest(verificationToken).toString("hex"), expiresAt, new Date().toISOString()],
+    );
     try {
       const verifyUrl = new URL("/account", publicUrl(request));
       verifyUrl.searchParams.set("verify", verificationToken);
       await sendCustomerEmail(email, "Verify your shop account", `Verify your email within 24 hours by opening this link:\n\n${verifyUrl.toString()}\n\nIf you did not request this account, you can ignore this email.`);
     } catch (error) {
-      database.prepare("DELETE FROM customers WHERE id = ?").run(id);
+      await db.run("DELETE FROM customers WHERE id = ?", [id]);
       throw error;
     }
     response.status(202).json({ message: "Check your email for a verification link. The link expires in 24 hours." });
   });
 
-  router.post("/customer/verify-email", (request, response) => {
+  router.post("/customer/verify-email", async (request, response) => {
     const token = typeof request.body?.token === "string" ? request.body.token : "";
     if (!/^[a-f0-9]{64}$/.test(token)) return response.status(400).json({ error: "This verification link is invalid or expired." });
-    const customer = findCustomerByVerification.get(digest(token).toString("hex"), new Date().toISOString());
+    const customer = await findCustomerByVerification(digest(token).toString("hex"), new Date().toISOString());
     if (!customer) return response.status(400).json({ error: "This verification link is invalid or expired." });
-    database.prepare("UPDATE customers SET email_verified = 1, verification_token_hash = NULL, verification_expires_at = NULL WHERE id = ?").run(customer.id);
+    await db.run("UPDATE customers SET email_verified = 1, verification_token_hash = NULL, verification_expires_at = NULL WHERE id = ?", [customer.id]);
     response.json({ message: "Email verified. You can now sign in." });
   });
 
@@ -228,10 +191,10 @@ function buildRouter({ database }) {
     if (!rateLimit(request, response, `resend-verification:${request.ip}`, 5, 60 * 60 * 1000)) return;
     if (!smtpConfigured) return response.status(503).json({ error: "Email delivery is not configured yet." });
     const email = normalizedEmail(request.body?.email);
-    const customer = findCustomerByEmail.get(email);
+    const customer = await findCustomerByEmail(email);
     if (customer && !customer.email_verified) {
       const token = createToken();
-      saveVerification.run(digest(token).toString("hex"), new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), customer.id);
+      await saveVerification(digest(token).toString("hex"), new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), customer.id);
       const verifyUrl = new URL("/account", publicUrl(request));
       verifyUrl.searchParams.set("verify", token);
       await sendCustomerEmail(email, "Verify your shop account", `Verify your email within 24 hours by opening this link:\n\n${verifyUrl.toString()}\n\nIf you did not request this account, you can ignore this email.`);
@@ -239,11 +202,11 @@ function buildRouter({ database }) {
     response.status(202).json({ message: "If that email has an unverified account, a new verification link has been sent." });
   });
 
-  router.post("/customer/login", (request, response) => {
+  router.post("/customer/login", async (request, response) => {
     if (!rateLimit(request, response, `login:${request.ip}`, 10, 15 * 60 * 1000)) return;
     const email = normalizedEmail(request.body?.email);
     const password = request.body?.password;
-    const customer = findCustomerByEmail.get(email);
+    const customer = await findCustomerByEmail(email);
     const suppliedHash = typeof password === "string" && password.length <= 128
       ? makePasswordHash(password, customer?.password_salt || "invalid-account-salt").hash
       : "";
@@ -281,10 +244,10 @@ function buildRouter({ database }) {
     if (!rateLimit(request, response, `recovery:${request.ip}`, 5, 60 * 60 * 1000)) return;
     if (!smtpConfigured) return response.status(503).json({ error: "Password recovery email is not configured yet." });
     const email = normalizedEmail(request.body?.email);
-    const customer = findCustomerByEmail.get(email);
+    const customer = await findCustomerByEmail(email);
     if (customer) {
       const token = createToken();
-      saveReset.run(digest(token).toString("hex"), new Date(Date.now() + 60 * 60 * 1000).toISOString(), customer.id);
+      await saveReset(digest(token).toString("hex"), new Date(Date.now() + 60 * 60 * 1000).toISOString(), customer.id);
       const resetUrl = new URL("/account", publicUrl(request));
       resetUrl.searchParams.set("reset", token);
       await sendCustomerEmail(email, "Reset your shop account password", `Reset your password within one hour by opening this link:\n\n${resetUrl.toString()}\n\nIf you did not request a password reset, you can ignore this email.`);
@@ -292,15 +255,15 @@ function buildRouter({ database }) {
     response.status(202).json({ message: "If an account matches that email, a password reset link has been sent." });
   });
 
-  router.post("/customer/reset-password", (request, response) => {
+  router.post("/customer/reset-password", async (request, response) => {
     const token = typeof request.body?.token === "string" ? request.body.token : "";
     if (!/^[a-f0-9]{64}$/.test(token)) return response.status(400).json({ error: "This password reset link is invalid or expired." });
     const password = request.body?.password;
     validPassword(password);
-    const customer = findCustomerByReset.get(digest(token).toString("hex"), new Date().toISOString());
+    const customer = await findCustomerByReset(digest(token).toString("hex"), new Date().toISOString());
     if (!customer) return response.status(400).json({ error: "This password reset link is invalid or expired." });
     const credentials = makePasswordHash(password);
-    database.prepare("UPDATE customers SET password_hash = ?, password_salt = ?, reset_token_hash = NULL, reset_expires_at = NULL WHERE id = ?").run(credentials.hash, credentials.salt, customer.id);
+    await db.run("UPDATE customers SET password_hash = ?, password_salt = ?, reset_token_hash = NULL, reset_expires_at = NULL WHERE id = ?", [credentials.hash, credentials.salt, customer.id]);
     for (const [sessionToken, session] of customerSessions) {
       if (session.customerId === customer.id) customerSessions.delete(sessionToken);
     }
@@ -312,27 +275,33 @@ function buildRouter({ database }) {
     response.json({ stripe: stripeConfigured, paypal: paypalConfigured });
   });
 
-  router.get("/customer/orders", requireCustomer, (request, response) => {
-    response.json(customerOrders.all(request.customerSession.customerId).map((order) => ({
-      id: order.id,
-      provider: order.provider,
-      status: order.status,
-      amount: order.amount_cents / 100,
-      shippingAddress: JSON.parse(order.shipping_address),
-      createdAt: order.created_at,
-      items: orderItems.all(order.id).map((item) => ({
-        name: item.name,
-        unitPrice: item.unit_price_cents / 100,
-        quantity: item.quantity,
-      })),
-    })));
+  router.get("/customer/orders", requireCustomer, async (request, response) => {
+    const orders = await db.all("SELECT * FROM orders WHERE customer_id = ? ORDER BY created_at DESC", [request.customerSession.customerId]);
+    const results = [];
+    for (const order of orders) {
+      const items = await db.all("SELECT * FROM order_items WHERE order_id = ?", [order.id]);
+      results.push({
+        id: order.id,
+        provider: order.provider,
+        status: order.status,
+        amount: order.amount_cents / 100,
+        shippingAddress: JSON.parse(order.shipping_address),
+        createdAt: order.created_at,
+        items: items.map((item) => ({
+          name: item.name,
+          unitPrice: item.unit_price_cents / 100,
+          quantity: item.quantity,
+        })),
+      });
+    }
+    response.json(results);
   });
 
-  router.post("/customer/checkout/cancel", requireCustomer, requireCustomerCsrf, (request, response) => {
+  router.post("/customer/checkout/cancel", requireCustomer, requireCustomerCsrf, async (request, response) => {
     const orderId = typeof request.body?.orderId === "string" ? request.body.orderId : "";
-    const order = orderId ? orderForCustomer.get(orderId, request.customerSession.customerId) : null;
+    const order = orderId ? await orderForCustomer(orderId, request.customerSession.customerId) : null;
     if (!order) return response.status(404).json({ error: "The order was not found for this account." });
-    if (order.status === "pending_payment") updateOrderStatus.run("cancelled", new Date().toISOString(), order.id);
+    if (order.status === "pending_payment") await updateOrderStatus("cancelled", new Date().toISOString(), order.id);
     response.json({ status: order.status === "pending_payment" ? "cancelled" : order.status });
   });
 
@@ -348,34 +317,35 @@ function buildRouter({ database }) {
       quantities.set(item.productId, (quantities.get(item.productId) || 0) + item.quantity);
     }
     if ([...quantities.values()].some((quantity) => quantity > 10)) throw new CustomerInputError("You can order up to 10 of each product.");
-    const selectProduct = database.prepare("SELECT id, name, price FROM products WHERE id = ? AND published = 1");
-    const products = [...quantities].map(([id, quantity]) => {
-      const product = selectProduct.get(id);
+    const products = [];
+    for (const [id, quantity] of quantities) {
+      const product = await db.get("SELECT id, name, price FROM products WHERE id = ? AND published = 1", [id]);
       if (!product) throw new CustomerInputError("A product in your bag is no longer available. Refresh the shop and try again.");
-      return { ...product, quantity, unitPriceCents: Math.round(product.price * 100) };
-    });
+      products.push({ ...product, quantity, unitPriceCents: Math.round(Number(product.price) * 100) });
+    }
     const amountCents = products.reduce((sum, product) => sum + product.unitPriceCents * product.quantity, 0);
     if (!Number.isSafeInteger(amountCents) || amountCents < 1) throw new CustomerInputError("The order total is invalid.");
 
     const id = randomUUID();
     const now = new Date().toISOString();
-    database.exec("BEGIN IMMEDIATE");
-    try {
-      insertOrder.run(id, request.customerSession.customerId, provider, amountCents, JSON.stringify(shipping), now, now);
+    await db.transaction(async (tx) => {
+      await tx.run(
+        "INSERT INTO orders (id, customer_id, provider, status, amount_cents, shipping_address, created_at, updated_at) VALUES (?, ?, ?, 'pending_payment', ?, ?, ?, ?)",
+        [id, request.customerSession.customerId, provider, amountCents, JSON.stringify(shipping), now, now],
+      );
       for (const product of products) {
-        insertOrderItem.run(randomUUID(), id, product.id, product.name, product.unitPriceCents, product.quantity);
+        await tx.run(
+          "INSERT INTO order_items (id, order_id, product_id, name, unit_price_cents, quantity) VALUES (?, ?, ?, ?, ?, ?)",
+          [randomUUID(), id, product.id, product.name, product.unitPriceCents, product.quantity],
+        );
       }
-      database.exec("COMMIT");
-    } catch (error) {
-      database.exec("ROLLBACK");
-      throw error;
-    }
+    });
     return { id, amountCents, shipping, products };
   }
 
   router.post("/customer/checkout/stripe", requireCustomer, requireCustomerCsrf, async (request, response) => {
     if (!stripeConfigured) return response.status(503).json({ error: "Stripe checkout is not configured. The shop owner must configure Stripe and its webhook first." });
-    const customer = findCustomerById.get(request.customerSession.customerId);
+    const customer = await findCustomerById(request.customerSession.customerId);
     if (!customer?.email_verified) return response.status(403).json({ error: "Verify your email before checkout." });
     const order = await prepareOrder(request, "stripe");
     try {
@@ -397,10 +367,10 @@ function buildRouter({ database }) {
         cancel_url: `${publicUrl(request)}/account?checkout=cancelled&order_id=${encodeURIComponent(order.id)}`,
       });
       if (!checkout.url) throw new Error("Stripe did not return a checkout link.");
-      updateOrderProvider.run(checkout.id, new Date().toISOString(), order.id);
+      await updateOrderProvider(checkout.id, new Date().toISOString(), order.id);
       response.json({ url: checkout.url });
     } catch (error) {
-      updateOrderStatus.run("failed", new Date().toISOString(), order.id);
+      await updateOrderStatus("failed", new Date().toISOString(), order.id);
       throw error;
     }
   });
@@ -410,17 +380,17 @@ function buildRouter({ database }) {
     const sessionId = typeof request.body?.sessionId === "string" ? request.body.sessionId : "";
     if (!sessionId) return response.status(400).json({ error: "The payment session is missing." });
     const checkout = await stripe.checkout.sessions.retrieve(sessionId);
-    const order = checkout.metadata?.orderId ? orderForCustomer.get(checkout.metadata.orderId, request.customerSession.customerId) : null;
+    const order = checkout.metadata?.orderId ? await orderForCustomer(checkout.metadata.orderId, request.customerSession.customerId) : null;
     if (!order || order.provider_order_id !== checkout.id || checkout.payment_status !== "paid") {
       return response.status(400).json({ error: "Payment has not been confirmed for this account." });
     }
-    updateOrderStatus.run("paid", new Date().toISOString(), order.id);
+    await updateOrderStatus("paid", new Date().toISOString(), order.id);
     response.json({ status: "paid" });
   });
 
   router.post("/customer/checkout/paypal", requireCustomer, requireCustomerCsrf, async (request, response) => {
     if (!paypalConfigured) return response.status(503).json({ error: "PayPal checkout is not configured. The shop owner must configure PayPal merchant credentials first." });
-    const customer = findCustomerById.get(request.customerSession.customerId);
+    const customer = await findCustomerById(request.customerSession.customerId);
     if (!customer?.email_verified) return response.status(403).json({ error: "Verify your email before checkout." });
     const order = await prepareOrder(request, "paypal");
     try {
@@ -457,10 +427,10 @@ function buildRouter({ database }) {
       });
       const approvalUrl = payload.links?.find((link) => link.rel === "payer-action" || link.rel === "approve")?.href;
       if (!approvalUrl) throw new Error("PayPal did not return an approval link.");
-      updateOrderProvider.run(payload.id, new Date().toISOString(), order.id);
+      await updateOrderProvider(payload.id, new Date().toISOString(), order.id);
       response.json({ url: approvalUrl });
     } catch (error) {
-      updateOrderStatus.run("failed", new Date().toISOString(), order.id);
+      await updateOrderStatus("failed", new Date().toISOString(), order.id);
       throw error;
     }
   });
@@ -468,7 +438,7 @@ function buildRouter({ database }) {
   router.post("/customer/checkout/paypal/capture", requireCustomer, requireCustomerCsrf, async (request, response) => {
     if (!paypalConfigured) return response.status(503).json({ error: "PayPal checkout is not configured." });
     const paypalOrderId = typeof request.body?.orderId === "string" ? request.body.orderId : "";
-    const order = database.prepare("SELECT * FROM orders WHERE provider_order_id = ? AND customer_id = ? AND provider = 'paypal'").get(paypalOrderId, request.customerSession.customerId);
+    const order = await db.get("SELECT * FROM orders WHERE provider_order_id = ? AND customer_id = ? AND provider = 'paypal'", [paypalOrderId, request.customerSession.customerId]);
     if (!order) return response.status(404).json({ error: "The PayPal order was not found for this account." });
     if (order.status === "paid") return response.json({ status: "paid" });
     const accessToken = await getPayPalAccessToken();
@@ -483,7 +453,7 @@ function buildRouter({ database }) {
       || Math.round(capturedAmount * 100) !== order.amount_cents) {
       return response.status(400).json({ error: "PayPal has not confirmed this order as paid." });
     }
-    updateOrderStatus.run("paid", new Date().toISOString(), order.id);
+    await updateOrderStatus("paid", new Date().toISOString(), order.id);
     response.json({ status: "paid" });
   });
 
@@ -530,8 +500,8 @@ export function createCustomerRouter(options) {
   return router;
 }
 
-export function handleStripeWebhook(database) {
-  return (request, response) => {
+export function handleStripeWebhook(db) {
+  return async (request, response) => {
     if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) return response.status(503).send("Stripe webhook is not configured.");
     let event;
     try {
@@ -540,19 +510,28 @@ export function handleStripeWebhook(database) {
       console.error("Stripe webhook signature verification failed:", error.message);
       return response.status(400).send("Invalid webhook signature.");
     }
-    if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") {
-      const checkout = event.data.object;
-      if (checkout.payment_status === "paid" && checkout.metadata?.orderId) {
-        database.prepare("UPDATE orders SET status = 'paid', updated_at = ? WHERE id = ? AND provider = 'stripe' AND provider_order_id = ?")
-          .run(new Date().toISOString(), checkout.metadata.orderId, checkout.id);
+    try {
+      if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") {
+        const checkout = event.data.object;
+        if (checkout.payment_status === "paid" && checkout.metadata?.orderId) {
+          await db.run(
+            "UPDATE orders SET status = 'paid', updated_at = ? WHERE id = ? AND provider = 'stripe' AND provider_order_id = ?",
+            [new Date().toISOString(), checkout.metadata.orderId, checkout.id],
+          );
+        }
+      } else if (event.type === "checkout.session.expired") {
+        const checkout = event.data.object;
+        if (checkout.metadata?.orderId) {
+          await db.run(
+            "UPDATE orders SET status = 'cancelled', updated_at = ? WHERE id = ? AND provider = 'stripe' AND status = 'pending_payment' AND provider_order_id = ?",
+            [new Date().toISOString(), checkout.metadata.orderId, checkout.id],
+          );
+        }
       }
-    } else if (event.type === "checkout.session.expired") {
-      const checkout = event.data.object;
-      if (checkout.metadata?.orderId) {
-        database.prepare("UPDATE orders SET status = 'cancelled', updated_at = ? WHERE id = ? AND provider = 'stripe' AND status = 'pending_payment' AND provider_order_id = ?")
-          .run(new Date().toISOString(), checkout.metadata.orderId, checkout.id);
-      }
+      response.json({ received: true });
+    } catch (error) {
+      console.error("Stripe webhook database update failed:", error);
+      response.status(500).send("Webhook processing failed.");
     }
-    response.json({ received: true });
   };
 }

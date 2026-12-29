@@ -1,11 +1,10 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DatabaseSync } from "node:sqlite";
 import express from "express";
 import { createCustomerRouter, handleStripeWebhook } from "./customer.js";
+import { openDatabase } from "./db.js";
 
 const root = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(root, "..");
@@ -22,66 +21,14 @@ const loginAttempts = new Map();
 
 class ValidationError extends Error {}
 
-mkdirSync(dirname(databasePath), { recursive: true });
-mkdirSync(uploadDirectory, { recursive: true });
-
-const database = new DatabaseSync(databasePath);
-database.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
-  CREATE TABLE IF NOT EXISTS products (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    category TEXT NOT NULL,
-    price REAL NOT NULL,
-    description TEXT NOT NULL,
-    image TEXT NOT NULL,
-    images TEXT NOT NULL,
-    published INTEGER NOT NULL DEFAULT 0,
-    position INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-`);
-
-const productColumns = database.prepare("PRAGMA table_info(products)").all();
-if (!productColumns.some((column) => column.name === "position")) {
-  database.exec("ALTER TABLE products ADD COLUMN position INTEGER NOT NULL DEFAULT 0");
-  const existingIds = database.prepare("SELECT id FROM products ORDER BY updated_at DESC, id ASC").all();
-  const setInitialPosition = database.prepare("UPDATE products SET position = ? WHERE id = ?");
-  database.exec("BEGIN IMMEDIATE");
-  try {
-    existingIds.forEach((product, position) => setInitialPosition.run(position, product.id));
-    database.exec("COMMIT");
-  } catch (error) {
-    database.exec("ROLLBACK");
-    throw error;
-  }
-}
-
-const selectAllProducts = database.prepare("SELECT * FROM products ORDER BY position ASC, updated_at DESC, id ASC");
-const selectPublicProducts = database.prepare("SELECT * FROM products WHERE published = 1 ORDER BY position ASC, updated_at DESC, id ASC");
-const selectProduct = database.prepare("SELECT * FROM products WHERE id = ?");
-const selectNextPosition = database.prepare("SELECT COALESCE(MAX(position), -1) + 1 AS position FROM products");
-const selectProductOrder = database.prepare("SELECT id FROM products ORDER BY position ASC, updated_at DESC, id ASC");
-const insertProduct = database.prepare(`
-  INSERT INTO products (id, name, category, price, description, image, images, published, position, created_at, updated_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-`);
-const updateProduct = database.prepare(`
-  UPDATE products SET name = ?, category = ?, price = ?, description = ?, image = ?, images = ?, updated_at = ?
-  WHERE id = ?
-`);
-const updatePublished = database.prepare("UPDATE products SET published = ?, updated_at = ? WHERE id = ?");
-const setProductPosition = database.prepare("UPDATE products SET position = ? WHERE id = ?");
-const deleteProduct = database.prepare("DELETE FROM products WHERE id = ?");
+const db = await openDatabase({ databasePath, uploadDirectory });
 
 function productFromRow(row) {
   return {
     id: row.id,
     name: row.name,
     category: row.category,
-    price: row.price,
+    price: Number(row.price),
     description: row.description,
     image: row.image,
     images: JSON.parse(row.images),
@@ -165,7 +112,7 @@ function validateProduct(input) {
 
 async function persistImages(images) {
   const storedImages = [];
-  const createdFiles = [];
+  const createdFilenames = [];
   try {
     for (const image of images) {
       if (image.startsWith("/uploads/")) {
@@ -174,27 +121,25 @@ async function persistImages(images) {
       }
       const contents = Buffer.from(image.slice("data:image/webp;base64,".length), "base64");
       const filename = `${randomUUID()}.webp`;
-      writeFileSync(join(uploadDirectory, filename), contents, { flag: "wx" });
-      createdFiles.push(join(uploadDirectory, filename));
+      await db.saveUpload(filename, contents);
+      createdFilenames.push(`/uploads/${filename}`);
       storedImages.push(`/uploads/${filename}`);
     }
-    return { storedImages, createdFiles };
+    return { storedImages, createdFiles: createdFilenames };
   } catch (error) {
-    removeProductImages(createdFiles.map((filename) => `/uploads/${filename.slice(uploadDirectory.length + 1)}`));
+    await removeProductImages(createdFilenames);
     throw error;
   }
 }
 
-function removeProductImages(images) {
+async function removeProductImages(images) {
   for (const image of images) {
     const filename = typeof image === "string" && image.match(/^\/uploads\/([0-9a-f-]{36}\.webp)$/i)?.[1];
     if (!filename) continue;
-    const path = join(uploadDirectory, filename);
-    if (!existsSync(path)) continue;
     try {
-      unlinkSync(path);
+      await db.deleteUpload(filename);
     } catch (error) {
-      if (error.code !== "ENOENT") console.error(`Could not remove uploaded product image ${filename}.`, error);
+      console.error(`Could not remove uploaded product image ${filename}.`, error);
     }
   }
 }
@@ -223,19 +168,37 @@ app.use(express.json({
     if (request.originalUrl.startsWith("/api/webhooks/stripe")) request.rawBody = Buffer.from(buffer);
   },
 }));
-app.use("/uploads", express.static(uploadDirectory, { fallthrough: false, immutable: true, maxAge: "1y" }));
 
-app.post("/api/webhooks/stripe", handleStripeWebhook(database));
-app.use("/api", createCustomerRouter({ database }));
-
-app.get("/api/health", (request, response) => {
-  response.set("Cache-Control", "no-store");
-  response.json({ status: "ok" });
+app.get("/uploads/:filename", async (request, response) => {
+  const { filename } = request.params;
+  if (!/^[0-9a-f-]{36}\.webp$/i.test(filename)) return response.status(404).end();
+  const data = await db.getUpload(filename);
+  if (!data) return response.status(404).end();
+  response.set({
+    "Content-Type": "image/webp",
+    "Cache-Control": "public, max-age=31536000, immutable",
+  });
+  response.send(data);
 });
 
-app.get("/api/products", (request, response) => {
+app.post("/api/webhooks/stripe", handleStripeWebhook(db));
+app.use("/api", createCustomerRouter({ db }));
+
+app.get("/api/health", async (request, response) => {
   response.set("Cache-Control", "no-store");
-  response.json(selectPublicProducts.all().map(productFromRow));
+  try {
+    await db.get("SELECT 1 AS ok");
+    response.json({ status: "ok" });
+  } catch (error) {
+    console.error("Health check failed:", error);
+    response.status(503).json({ status: "error" });
+  }
+});
+
+app.get("/api/products", async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const rows = await db.all("SELECT * FROM products WHERE published = 1 ORDER BY position ASC, updated_at DESC, id ASC");
+  response.json(rows.map(productFromRow));
 });
 
 app.get("/api/admin/session", (request, response) => {
@@ -251,7 +214,7 @@ app.get("/api/admin/session", (request, response) => {
 app.post("/api/admin/login", (request, response) => {
   response.set("Cache-Control", "no-store");
   if (!adminConfigured) {
-    return response.status(503).json({ error: "Set ADMIN_PASSWORD in .env to a password at least 16 characters long, then restart the server." });
+    return response.status(503).json({ error: "Set ADMIN_PASSWORD to a password at least 16 characters long, then restart the server." });
   }
 
   const ip = request.ip;
@@ -292,8 +255,9 @@ app.post("/api/admin/logout", requireAdmin, requireCsrf, (request, response) => 
   response.status(204).end();
 });
 
-app.get("/api/admin/products", requireAdmin, (request, response) => {
-  response.json(selectAllProducts.all().map(productFromRow));
+app.get("/api/admin/products", requireAdmin, async (request, response) => {
+  const rows = await db.all("SELECT * FROM products ORDER BY position ASC, updated_at DESC, id ASC");
+  response.json(rows.map(productFromRow));
 });
 
 app.post("/api/admin/products", requireAdmin, requireCsrf, async (request, response) => {
@@ -302,71 +266,79 @@ app.post("/api/admin/products", requireAdmin, requireCsrf, async (request, respo
   try {
     const now = new Date().toISOString();
     const id = randomUUID();
-    const position = selectNextPosition.get().position;
-    insertProduct.run(id, input.name, input.category, input.price, input.description, storedImages[0], JSON.stringify(storedImages), 0, position, now, now);
-    response.status(201).json(productFromRow(selectProduct.get(id)));
+    const nextRow = await db.get("SELECT COALESCE(MAX(position), -1) + 1 AS position FROM products");
+    const position = Number(nextRow?.position ?? 0);
+    await db.run(
+      `INSERT INTO products (id, name, category, price, description, image, images, published, position, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, input.name, input.category, input.price, input.description, storedImages[0], JSON.stringify(storedImages), 0, position, now, now],
+    );
+    response.status(201).json(productFromRow(await db.get("SELECT * FROM products WHERE id = ?", [id])));
   } catch (error) {
-    removeProductImages(createdFiles.map((filename) => `/uploads/${filename.slice(uploadDirectory.length + 1)}`));
+    await removeProductImages(createdFiles);
     throw error;
   }
 });
 
 app.put("/api/admin/products/:id", requireAdmin, requireCsrf, async (request, response) => {
-  const existing = selectProduct.get(request.params.id);
+  const existing = await db.get("SELECT * FROM products WHERE id = ?", [request.params.id]);
   if (!existing) return response.status(404).json({ error: "Product not found." });
   const input = validateProduct(request.body);
   const { storedImages, createdFiles } = await persistImages(input.images);
   let savedProduct;
   try {
-    updateProduct.run(input.name, input.category, input.price, input.description, storedImages[0], JSON.stringify(storedImages), new Date().toISOString(), request.params.id);
-    savedProduct = productFromRow(selectProduct.get(request.params.id));
+    await db.run(
+      "UPDATE products SET name = ?, category = ?, price = ?, description = ?, image = ?, images = ?, updated_at = ? WHERE id = ?",
+      [input.name, input.category, input.price, input.description, storedImages[0], JSON.stringify(storedImages), new Date().toISOString(), request.params.id],
+    );
+    savedProduct = productFromRow(await db.get("SELECT * FROM products WHERE id = ?", [request.params.id]));
   } catch (error) {
-    removeProductImages(createdFiles.map((filename) => `/uploads/${filename.slice(uploadDirectory.length + 1)}`));
+    await removeProductImages(createdFiles);
     throw error;
   }
   const keep = new Set(storedImages);
-  removeProductImages(JSON.parse(existing.images).filter((image) => !keep.has(image)));
+  await removeProductImages(JSON.parse(existing.images).filter((image) => !keep.has(image)));
   response.json(savedProduct);
 });
 
-app.patch("/api/admin/products/:id", requireAdmin, requireCsrf, (request, response) => {
+app.patch("/api/admin/products/:id", requireAdmin, requireCsrf, async (request, response) => {
   if (typeof request.body?.published !== "boolean") {
     return response.status(400).json({ error: "Provide a published true/false value." });
   }
-  const result = updatePublished.run(Number(request.body.published), new Date().toISOString(), request.params.id);
+  const result = await db.run(
+    "UPDATE products SET published = ?, updated_at = ? WHERE id = ?",
+    [Number(request.body.published), new Date().toISOString(), request.params.id],
+  );
   if (!result.changes) return response.status(404).json({ error: "Product not found." });
-  response.json(productFromRow(selectProduct.get(request.params.id)));
+  response.json(productFromRow(await db.get("SELECT * FROM products WHERE id = ?", [request.params.id])));
 });
 
-app.patch("/api/admin/products/:id/position", requireAdmin, requireCsrf, (request, response) => {
+app.patch("/api/admin/products/:id/position", requireAdmin, requireCsrf, async (request, response) => {
   const direction = request.body?.direction;
   if (direction !== "up" && direction !== "down") {
     return response.status(400).json({ error: "Choose whether to move the product up or down." });
   }
 
-  const order = selectProductOrder.all();
+  const order = await db.all("SELECT id FROM products ORDER BY position ASC, updated_at DESC, id ASC");
   const currentIndex = order.findIndex((product) => product.id === request.params.id);
   if (currentIndex === -1) return response.status(404).json({ error: "Product not found." });
   const nextIndex = currentIndex + (direction === "up" ? -1 : 1);
   if (nextIndex < 0 || nextIndex >= order.length) return response.status(204).end();
 
   [order[currentIndex], order[nextIndex]] = [order[nextIndex], order[currentIndex]];
-  database.exec("BEGIN IMMEDIATE");
-  try {
-    order.forEach((product, position) => setProductPosition.run(position, product.id));
-    database.exec("COMMIT");
-  } catch (error) {
-    database.exec("ROLLBACK");
-    throw error;
-  }
+  await db.transaction(async (tx) => {
+    for (let position = 0; position < order.length; position += 1) {
+      await tx.run("UPDATE products SET position = ? WHERE id = ?", [position, order[position].id]);
+    }
+  });
   response.status(204).end();
 });
 
-app.delete("/api/admin/products/:id", requireAdmin, requireCsrf, (request, response) => {
-  const existing = selectProduct.get(request.params.id);
+app.delete("/api/admin/products/:id", requireAdmin, requireCsrf, async (request, response) => {
+  const existing = await db.get("SELECT * FROM products WHERE id = ?", [request.params.id]);
   if (!existing) return response.status(404).json({ error: "Product not found." });
-  deleteProduct.run(request.params.id);
-  removeProductImages(JSON.parse(existing.images));
+  await db.run("DELETE FROM products WHERE id = ?", [request.params.id]);
+  await removeProductImages(JSON.parse(existing.images));
   response.status(204).end();
 });
 
@@ -393,5 +365,5 @@ if (existsSync(distDirectory)) {
 
 const port = Number(process.env.PORT || 3001);
 app.listen(port, "0.0.0.0", () => {
-  console.log(`Shop API listening on port ${port}${adminConfigured ? "" : " (admin locked: configure ADMIN_PASSWORD)"}`);
+  console.log(`Shop API listening on port ${port} (${db.isPostgres ? "postgres" : "sqlite"})${adminConfigured ? "" : " (admin locked: configure ADMIN_PASSWORD)"}`);
 });
